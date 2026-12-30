@@ -1,0 +1,199 @@
+diff --git a/src/chains/chain.routes.ts b/src/chains/chain.routes.ts
+index d42fc33..8e4c837 100644
+--- a/src/chains/chain.routes.ts
++++ b/src/chains/chain.routes.ts
+@@ -39,6 +39,7 @@ import {
+   WrapResponseSchema,
+ } from '../schemas/chain-schema';
+ import { httpErrors } from '../services/error-handler';
++import { addBscTestnetMutationGuard } from '../services/bsc-testnet-safety';
+ 
+ import { configuredDefaultWallet } from './default-wallet';
+ import {
+@@ -163,6 +164,13 @@ interface ChainParams {
+ 
+ export const chainRoutes: FastifyPluginAsync = async (fastify) => {
+   await fastify.register(sensible);
++  addBscTestnetMutationGuard(
++    fastify,
++    ['/:chain/wrap', '/:chain/unwrap'],
++    'network',
++    getEthereumChainConfig().defaultNetwork,
++    'ethereum',
++  );
+ 
+   fastify.get<{ Params: ChainParams; Querystring: StatusRequestType }>(
+     '/:chain/status',
+diff --git a/src/chains/ethereum/ethereum.ts b/src/chains/ethereum/ethereum.ts
+index 9687e09..a885196 100644
+--- a/src/chains/ethereum/ethereum.ts
++++ b/src/chains/ethereum/ethereum.ts
+@@ -12,6 +12,7 @@ import { ConfigManagerCertPassphrase } from '../../services/config-manager-cert-
+ import { ConfigManagerV2 } from '../../services/config-manager-v2';
+ import { badRequest, serviceUnavailable, transactionFailed } from '../../services/error-handler';
+ import { logger, redactUrl } from '../../services/logger';
++import { assertExpectedBscTestnetChainId } from '../../services/bsc-testnet-safety';
+ import { TokenService } from '../../services/token-service';
+ import { walletPath, isHardwareWallet as checkIsHardwareWallet } from '../../wallet/utils';
+ import { ReportBalance, WalletTokenBalance, balancesByKey } from '../wallet-balances';
+@@ -579,6 +580,13 @@ export class Ethereum {
+         }
+       }
+ 
++      // Never let a misrouted RPC make the BSC testnet instance usable. This is a
++      // direct eth_chainId read, not provider metadata/cached network state.
++      if (this.network === 'bsc-testnet') {
++        const rpcChainId = await this.provider.send('eth_chainId', []);
++        assertExpectedBscTestnetChainId(this.network, this.chainId, rpcChainId);
++      }
++
+       this._initialized = true;
+     } catch (e) {
+       logger.error(`Failed to initialize Ethereum chain: ${e}`);
+diff --git a/src/chains/ethereum/routes/approve.ts b/src/chains/ethereum/routes/approve.ts
+index 215db40..b3e6abc 100644
+--- a/src/chains/ethereum/routes/approve.ts
++++ b/src/chains/ethereum/routes/approve.ts
+@@ -6,6 +6,8 @@ import { getSpender as uniswapSpender } from '../../../connectors/uniswap/uniswa
+ import { TransactionStatus } from '../../../schemas/chain-schema';
+ import { bigNumberWithDecimalToStr } from '../../../services/base';
+ import { logger } from '../../../services/logger';
++import { addBscTestnetMutationGuard } from '../../../services/bsc-testnet-safety';
++import { getEthereumChainConfig } from '../ethereum.config';
+ import { Ethereum } from '../ethereum';
+ import { EthereumLedger } from '../ethereum-ledger';
+ import { ApproveRequestSchema, ApproveResponseSchema, ApproveRequestType, ApproveResponseType } from '../schemas';
+@@ -380,6 +382,7 @@ export async function approveEthereumToken(
+ }
+ 
+ export const approveRoute: FastifyPluginAsync = async (fastify) => {
++  addBscTestnetMutationGuard(fastify, ['/approve'], 'network', getEthereumChainConfig().defaultNetwork);
+   fastify.post<{
+     Body: ApproveRequestType;
+     Reply: ApproveResponseType;
+diff --git a/src/trading/trading.routes.ts b/src/trading/trading.routes.ts
+index d8102f1..694e04e 100644
+--- a/src/trading/trading.routes.ts
++++ b/src/trading/trading.routes.ts
+@@ -1,6 +1,7 @@
+ import sensible from '@fastify/sensible';
+ import { FastifyPluginAsync } from 'fastify';
+ 
++import { addBscTestnetMutationGuard } from '../services/bsc-testnet-safety';
+ import { poolsRoute } from './clmm/pools';
+ import { positionsRoute } from './clmm/positions';
+ import { positionsOwnedRoute } from './clmm/positions-owned';
+@@ -33,6 +34,7 @@ import { quoteSwapRoute, executeQuoteRoute, executeSwapRoute } from './trading-r
+  */
+ export const tradingRouterRoutes: FastifyPluginAsync = async (fastify) => {
+   await fastify.register(sensible);
++  addBscTestnetMutationGuard(fastify, ['/execute-swap', '/execute-quote'], 'chainNetwork');
+ 
+   fastify.register(quoteSwapRoute);
+   fastify.register(executeQuoteRoute);
+@@ -41,6 +43,11 @@ export const tradingRouterRoutes: FastifyPluginAsync = async (fastify) => {
+ 
+ export const tradingClmmRoutes: FastifyPluginAsync = async (fastify) => {
+   await fastify.register(sensible);
++  addBscTestnetMutationGuard(
++    fastify,
++    ['/execute-swap', '/create-pool', '/open', '/add', '/remove', '/collect-fees', '/close'],
++    'chainNetwork',
++  );
+ 
+   // Query routes
+   fastify.register(poolsRoute);
+@@ -64,6 +71,7 @@ export const tradingClmmRoutes: FastifyPluginAsync = async (fastify) => {
+ 
+ export const tradingAmmRoutes: FastifyPluginAsync = async (fastify) => {
+   await fastify.register(sensible);
++  addBscTestnetMutationGuard(fastify, ['/execute-swap', '/create-pool', '/add', '/remove'], 'chainNetwork');
+ 
+   // Query routes
+   fastify.register(ammPoolInfoRoute);
+diff --git a/src/services/bsc-testnet-safety.ts b/src/services/bsc-testnet-safety.ts
+new file mode 100644
+index 0000000..1d522ed
+--- /dev/null
++++ b/src/services/bsc-testnet-safety.ts
+@@ -0,0 +1,80 @@
++import type { FastifyInstance } from 'fastify';
++
++/** Strict startup check for the one configured BSC testnet network. */
++export function assertExpectedBscTestnetChainId(network: string, configuredChainId: number, rpcChainId: unknown): void {
++  if (network !== 'bsc-testnet') return;
++
++  if (configuredChainId !== 97) {
++    throw new Error(`Refusing bsc-testnet startup: configured chain ID is ${configuredChainId}, expected 97`);
++  }
++
++  let actualChainId: number;
++  if (typeof rpcChainId === 'number' && Number.isSafeInteger(rpcChainId)) {
++    actualChainId = rpcChainId;
++  } else if (typeof rpcChainId === 'string' && /^0x[0-9a-f]+$/i.test(rpcChainId)) {
++    actualChainId = Number.parseInt(rpcChainId.slice(2), 16);
++  } else if (typeof rpcChainId === 'string' && /^\d+$/.test(rpcChainId)) {
++    actualChainId = Number(rpcChainId);
++  } else {
++    throw new Error(`Refusing bsc-testnet startup: RPC returned invalid eth_chainId value ${String(rpcChainId)}`);
++  }
++
++  if (!Number.isSafeInteger(actualChainId) || actualChainId !== 97) {
++    throw new Error(`Refusing bsc-testnet startup: RPC chain ID is ${actualChainId}, expected 97`);
++  }
++}
++
++export type TestnetMutationSelector = 'chainNetwork' | 'network';
++
++/**
++ * Match Fastify's registered route template, never the caller-controlled URL. Encoded
++ * suffixes, query text, and trailing path tricks cannot change routeOptions.url.
++ */
++export function shouldBlockBscTestnetMutation(
++  method: string,
++  registeredRouteUrl: string,
++  body: unknown,
++  mutationRouteUrls: readonly string[],
++  selector: TestnetMutationSelector,
++  params?: unknown,
++  defaultNetwork?: string,
++  requiredChain?: string,
++): boolean {
++  if (method.toUpperCase() !== 'POST') return false;
++  if (!mutationRouteUrls.some((suffix) => registeredRouteUrl === suffix || registeredRouteUrl.endsWith(suffix))) return false;
++  if (requiredChain && (params === null || typeof params !== 'object' ||
++      (params as Record<string, unknown>).chain !== requiredChain)) return false;
++
++  const supplied = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)[selector] : undefined;
++  const network = typeof supplied === 'string' && supplied.length > 0 ? supplied : defaultNetwork;
++  return selector === 'chainNetwork'
++    ? network === 'ethereum-bsc-testnet'
++    : network === 'bsc-testnet';
++}
++
++export function addBscTestnetMutationGuard(
++  fastify: FastifyInstance,
++  mutationRouteUrls: readonly string[],
++  selector: TestnetMutationSelector,
++  defaultNetwork?: string,
++  requiredChain?: string,
++): void {
++  fastify.addHook('preHandler', async (request) => {
++    if (
++      shouldBlockBscTestnetMutation(
++        request.method,
++        request.routeOptions.url,
++        request.body,
++        mutationRouteUrls,
++        selector,
++        request.params,
++        defaultNetwork,
++        requiredChain,
++      )
++    ) {
++      throw fastify.httpErrors.forbidden(
++        'BSC testnet transaction execution is disabled by the local paper-testing safety guard',
++      );
++    }
++  });
++}
