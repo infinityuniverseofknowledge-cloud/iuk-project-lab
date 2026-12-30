@@ -1,0 +1,122 @@
+diff --git a/scripts/test-bsc-testnet-structural.py b/scripts/test-bsc-testnet-structural.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1be18f2b2fc42dfaee8db8f7551ebd8fa06b3c3
+--- /dev/null
++++ b/scripts/test-bsc-testnet-structural.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python3
++"""Dependency-free structural checks for BSC testnet support (not a Gateway integration test)."""
++from pathlib import Path
++import re
++import subprocess
++import argparse
++parser = argparse.ArgumentParser()
++parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1], help='Gateway checkout root')
++ROOT = parser.parse_args().root.resolve()
++def read(p): return (ROOT / p).read_text()
++def require(ok, msg):
++    if not ok: raise AssertionError(msg)
++config = read('src/connectors/pancakeswap/pancakeswap.config.ts')
++contracts = read('src/connectors/pancakeswap/pancakeswap.contracts.ts')
++testnet = contracts.split("  'bsc-testnet': {", 1)[1].split("  },", 1)[0]
++mainnet = contracts.split('  bsc: {', 1)[1].split("  },", 1)[0]
++chain = read('src/templates/chains/ethereum/bsc-testnet.yml')
++fee_path = 'src/connectors/pancakeswap/amm-routes/poolInfo.ts'
++fee = read(fee_path)
++base_fee = subprocess.check_output(['git', '-C', str(ROOT), 'show', '72d3938bd5aee723c9ce607813f572b6444d34d9:' + fee_path], text=True)
++router = read('src/connectors/pancakeswap/universal-router.ts')
++require("'bsc-testnet'].includes(network)" in config, 'testnet network missing from connector filter')
++require("'bsc-testnet'" in read('src/chains/ethereum/ethereum.utils.ts'), 'testnet fallback missing')
++require(re.search(r'^chainID:\s*97$', chain, re.M), 'chain ID must be 97')
++require('nodeURL: https://data-seed-prebsc-1-s1.bnbchain.org:8545' in chain, 'unexpected testnet RPC')
++expected = {
++ 'pancakeswapV2RouterAddress': '0xD99D1c33F9fC3444f8101754aBC46c52416550D1',
++ 'pancakeswapV2FactoryAddress': '0x6725F303b657a9451d8BA641348b6761A6CC7a17',
++ 'pancakeswapV3FactoryAddress': '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865',
++ 'universalRouterV2Address': '0x9a489505a00cE272eAa5e07Dba6491314CaE3796',
++}
++for key, value in expected.items(): require(f"{key}: '{value}'" in testnet, f'{key} mismatch')
++for key, value in {'pancakeswapV2RouterAddress':'0x10ED43C718714eb63d5aA57B78B54704E256024E','pancakeswapV2FactoryAddress':'0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73'}.items():
++    require(f"{key}: '{value}'" in mainnet, f'mainnet regression: {key}')
++require(fee == base_fee, 'poolInfo.ts must remain byte-for-byte identical to base commit')
++require('feePct: 0.3' in fee, 'base feePct assumption changed unexpectedly')
++print('NOTE: existing 0.3% feePct is not validated for this pool; do not use it for decisions or execution until confirmed.')
++require("'bsc-testnet': [\n    { symbol: 'WBNB', address: '0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd'" in router, 'testnet WBNB intermediate missing')
++print('PASS: testnet chain/router/factory/filter; mainnet V2 addresses preserved; poolInfo.ts unchanged from base.')
+diff --git a/src/chains/ethereum/ethereum.utils.ts b/src/chains/ethereum/ethereum.utils.ts
+index 410af13f96982bf9936b788df91143f34fea6f2f..80349bc82af4cc54e7f1f374c52b6db252dd784e 100644
+--- a/src/chains/ethereum/ethereum.utils.ts
++++ b/src/chains/ethereum/ethereum.utils.ts
+@@ -26,6 +26,7 @@ export const getAvailableEthereumNetworks = (): string[] => {
+       'base',
+       'sepolia',
+       'bsc',
++      'bsc-testnet',
+       'avalanche',
+       'celo',
+       'polygon',
+diff --git a/src/connectors/pancakeswap/pancakeswap.config.ts b/src/connectors/pancakeswap/pancakeswap.config.ts
+index 22e901de43f4381dea5969404edf98791d0393d2..8a797f31ec3f0d77df7284f846b4779950f107d7 100644
+--- a/src/connectors/pancakeswap/pancakeswap.config.ts
++++ b/src/connectors/pancakeswap/pancakeswap.config.ts
+@@ -7,7 +7,7 @@ export namespace PancakeswapConfig {
+   // See https://developer.pancakeswap.finance/contracts/v3/addresses#smart-router
+   export const chain = 'ethereum';
+   export const networks = getAvailableEthereumNetworks().filter((network) =>
+-    ['mainnet', 'arbitrum', 'base', 'bsc'].includes(network),
++    ['mainnet', 'arbitrum', 'base', 'bsc', 'bsc-testnet'].includes(network),
+   );
+   export type Network = string;
+ 
+diff --git a/src/connectors/pancakeswap/pancakeswap.contracts.ts b/src/connectors/pancakeswap/pancakeswap.contracts.ts
+index 39f483da3e93c83741f3147c385c49c7394b259a..22c05b848a464c363bd5e57b214b179a7b38a2b8 100644
+--- a/src/connectors/pancakeswap/pancakeswap.contracts.ts
++++ b/src/connectors/pancakeswap/pancakeswap.contracts.ts
+@@ -72,6 +72,19 @@ export const contractAddresses: NetworkContractAddresses = {
+     // Universal Router V2 - Official Pancakeswap address
+     universalRouterV2Address: '0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86',
+   },
++  'bsc-testnet': {
++    // PancakeSwap BSC testnet: official V2/V3 address directories.
++    // V2: https://developer.pancake.xyz/contracts/v2/addresses
++    // V3/router: https://developer.pancake.xyz/contracts/v3/addresses
++    pancakeswapV2RouterAddress: '0xD99D1c33F9fC3444f8101754aBC46c52416550D1',
++    pancakeswapV2FactoryAddress: '0x6725F303b657a9451d8BA641348b6761A6CC7a17',
++    pancakeswapV3SwapRouter02Address: '0x1b81D678ffb9C0263b24A97847620C99d213eB14',
++    pancakeswapV3NftManagerAddress: '0x427bF5b37357632377eCbEC9de3626C71A5396c1',
++    pancakeswapV3QuoterV2ContractAddress: '0xbC203d7f83677c7ed3F7acEc959963E7F4ECC5C2',
++    pancakeswapV3FactoryAddress: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865',
++    pancakeswapV3PoolDeployerAddress: '0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9',
++    universalRouterV2Address: '0x9a489505a00cE272eAa5e07Dba6491314CaE3796',
++  },
+   bsc: {
+     // V2 contracts - Official Pancakeswap addresses
+     pancakeswapV2RouterAddress: '0x10ED43C718714eb63d5aA57B78B54704E256024E',
+diff --git a/src/connectors/pancakeswap/universal-router.ts b/src/connectors/pancakeswap/universal-router.ts
+index 12ffa337ad45b2e90045b8ffa905b9305723841f..403cebc33d11edd664602c43b29bca5910f475be 100644
+--- a/src/connectors/pancakeswap/universal-router.ts
++++ b/src/connectors/pancakeswap/universal-router.ts
+@@ -31,6 +31,9 @@ const V3_FEE_TIERS = [FeeAmount.LOWEST, FeeAmount.LOW, FeeAmount.MEDIUM, FeeAmou
+ // Common intermediate/base tokens for multi-hop routing per network
+ // These are the most liquid tokens that are commonly used as routing intermediates
+ const INTERMEDIATE_TOKENS: { [network: string]: { symbol: string; address: string; decimals: number }[] } = {
++  'bsc-testnet': [
++    { symbol: 'WBNB', address: '0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd', decimals: 18 },
++  ],
+   bsc: [
+     { symbol: 'WBNB', address: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c', decimals: 18 },
+     { symbol: 'USDT', address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },
+diff --git a/src/templates/chains/ethereum/bsc-testnet.yml b/src/templates/chains/ethereum/bsc-testnet.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1094b6e1de4a167e2a58bafeb903311c4f3eb76
+--- /dev/null
++++ b/src/templates/chains/ethereum/bsc-testnet.yml
+@@ -0,0 +1,8 @@
++chainID: 97
++geckoId: bsc
++nodeURL: https://data-seed-prebsc-1-s1.bnbchain.org:8545
++nativeCurrencySymbol: tBNB
++transactionExecutionTimeoutMs: 10000
++swapProvider: pancakeswap/router
++
++# Legacy gas price (in GWEI); when omitted, Gateway reads it from the testnet RPC.
