@@ -1,0 +1,81 @@
+name: IUK Hummingbot testnet compile and read-only smoke
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  gateway-build-and-readonly-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI: "true"
+      GATEWAY_BIND_ADDRESS: 127.0.0.1
+    steps:
+      - name: Checkout PR source without persisting credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Fetch pinned public Gateway source and apply candidate patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream="$RUNNER_TEMP/hummingbot-gateway"
+          mkdir -p "$upstream"
+          git -C "$upstream" init
+          git -C "$upstream" fetch --no-tags --depth=1 https://github.com/hummingbot/gateway.git 72d3938bd5aee723c9ce607813f572b6444d34d9
+          git -C "$upstream" checkout --detach FETCH_HEAD
+          for patch in "$GITHUB_WORKSPACE/ci/hummingbot/patches/iuk_hummingbot97_v2.patch" "$GITHUB_WORKSPACE/ci/hummingbot/patches/iuk_hummingbot_fix_v3.patch" "$GITHUB_WORKSPACE/ci/hummingbot/patches/iuk_hummingbot_guard_v3.patch"; do
+            git -C "$upstream" apply --check "$patch"
+            git -C "$upstream" apply "$patch"
+          done
+          git -C "$upstream" diff --check
+          python3 "$upstream/scripts/test-bsc-testnet-structural.py"
+          echo "HUMMINGBOT_GATEWAY_DIR=$upstream" >> "$GITHUB_ENV"
+      - name: Install locked dependencies and compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$HUMMINGBOT_GATEWAY_DIR"
+          corepack enable
+          corepack prepare pnpm@10.10.0 --activate
+          pnpm --version
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+      - name: Boot loopback and exercise read-only GET endpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$HUMMINGBOT_GATEWAY_DIR"
+          base="http://127.0.0.1:15888"
+          log="$RUNNER_TEMP/gateway-smoke.log"
+          GATEWAY_TEST_MODE=dev GATEWAY_BIND_ADDRESS=127.0.0.1 START_SERVER=true pnpm start -- --dev >"$log" 2>&1 &
+          server_pid=$!
+          cleanup() { kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          status_code='000'
+          for _ in $(seq 1 45); do
+            status_code=$(curl --silent --show-error --max-time 5 -o "$RUNNER_TEMP/status.json" -w '%{http_code}' "$base/chains/ethereum/status?network=bsc-testnet" || true)
+            [ "$status_code" = "200" ] && break
+            kill -0 "$server_pid" 2>/dev/null || { echo 'Gateway exited during startup.'; tail -n 60 "$log"; exit 1; }
+            sleep 1
+          done
+          if [ "$status_code" != "200" ]; then echo "BSC testnet status GET returned HTTP $status_code"; tail -n 60 "$log"; exit 1; fi
+          echo 'PASS: GET /chains/ethereum/status?network=bsc-testnet (HTTP 200)'
+          quote_code=$(curl --silent --show-error --max-time 30 --get -o "$RUNNER_TEMP/quote.json" -w '%{http_code}' --data-urlencode 'chainNetwork=ethereum-bsc-testnet' --data-urlencode 'connector=pancakeswap' --data-urlencode 'baseToken=0x85C8D0F5fe3Fb5359A6e2E96ed95CF6B76539d57' --data-urlencode 'quoteToken=0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd' --data-urlencode 'amount=10' --data-urlencode 'side=SELL' --data-urlencode 'poolAddress=0xc4cb71e394cf86f76a76acf6b901405ad02b0dbe' --data-urlencode 'slippagePct=1' "$base/trading/amm/quote-swap" || true)
+          if [ "$quote_code" != "200" ]; then
+            echo "Read-only quote GET returned HTTP $quote_code"
+            python3 -c 'import pathlib,os; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"quote.json"; print(p.read_text()[:3000] if p.exists() else "No response body")'
+            tail -n 60 "$log"
+            exit 1
+          fi
+          echo 'PASS: GET /trading/amm/quote-swap (HTTP 200; read-only eth_call only)'
