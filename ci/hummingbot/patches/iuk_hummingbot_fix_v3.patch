@@ -1,0 +1,239 @@
+diff --git a/src/connectors/pancakeswap/amm-routes/poolInfo.ts b/src/connectors/pancakeswap/amm-routes/poolInfo.ts
+index 773a79a..624bdb8 100644
+--- a/src/connectors/pancakeswap/amm-routes/poolInfo.ts
++++ b/src/connectors/pancakeswap/amm-routes/poolInfo.ts
+@@ -4,13 +4,13 @@ import { Ethereum } from '../../../chains/ethereum/ethereum';
+ import { PoolInfo } from '../../../schemas/amm-schema';
+ import { httpErrors } from '../../../services/error-handler';
+ import { Pancakeswap } from '../pancakeswap';
+-import { IPancakeswapV2PairABI } from '../pancakeswap.contracts';
++import { getPancakeswapV2RouterAddress, IPancakeswapV2FactoryABI, IPancakeswapV2PairABI, IPancakeswapV2Router02ABI } from '../pancakeswap.contracts';
+ import { formatTokenAmount } from '../pancakeswap.utils';
+ 
+ /**
+  * Standard AMM pool-info accessor: given a network and a Pancakeswap V2 pool (pair) address, returns
+- * the shared PoolInfo shape. V2 pairs are pool-addressed and carry a fixed 0.30% fee; token0 is
+- * treated as base and token1 as quote (the pair contract is the authoritative source of ordering).
++ * the shared PoolInfo shape. The known BSC testnet IUK/WBNB deployment is quoted by its router; only that exact pool is
++ * assigned its observed 0.20% fee. Other networks retain their existing 0.30% metadata.
+  */
+ export async function getPoolInfo(network: string, poolAddress: string): Promise<PoolInfo> {
+   const ethereum = await Ethereum.getInstance(network);
+@@ -44,11 +44,39 @@ export async function getPoolInfo(network: string, poolAddress: string): Promise
+   // Price is quoteToken per baseToken.
+   const price = quoteTokenAmount / baseTokenAmount;
+ 
++  let feePct = 0.3;
++  if (network === 'bsc-testnet') {
++    const observedNetwork = await ethereum.provider.getNetwork();
++    if (Number(observedNetwork.chainId) !== 97 || ethereum.chainId !== 97 ||
++        getPancakeswapV2RouterAddress(network).toLowerCase() !== '0xd99d1c33f9fc3444f8101754abc46c52416550d1') {
++      throw httpErrors.badRequest('BSC testnet chain/router mismatch; pool fee metadata refused');
++    }
++    const router = new Contract(getPancakeswapV2RouterAddress(network), IPancakeswapV2Router02ABI.abi, ethereum.provider);
++    const pairFactory = String(await pairContract.factory()).toLowerCase();
++    const routerFactory = String(await router.factory()).toLowerCase();
++    const factoryAddress = '0x6725f303b657a9451d8ba641348b6761a6cc7a17';
++    const factory = new Contract(factoryAddress, IPancakeswapV2FactoryABI.abi, ethereum.provider);
++    const canonicalPair = String(await factory.getPair(token0Address, token1Address)).toLowerCase();
++    if (pairFactory !== factoryAddress || routerFactory !== factoryAddress || canonicalPair !== poolAddress.toLowerCase()) {
++      throw httpErrors.badRequest('BSC testnet router/pair/factory mismatch; fee metadata refused');
++    }
++    const allowed = new Set([
++      '0x85c8d0f5fe3fb5359a6e2e96ed95cf6b76539d57',
++      '0xae13d989dac2f0debff460ac112a837c89baa7cd',
++    ]);
++    const allowedPool = '0xc4cb71e394cf86f76a76acf6b901405ad02b0dbe';
++    if (poolAddress.toLowerCase() !== allowedPool || !allowed.has(pairToken0.address.toLowerCase()) ||
++        !allowed.has(pairToken1.address.toLowerCase()) || pairToken0.address.toLowerCase() === pairToken1.address.toLowerCase()) {
++      throw httpErrors.badRequest('Unsupported BSC testnet pool; fee metadata is not verified');
++    }
++    feePct = 0.2;
++  }
++
+   return {
+     address: poolAddress,
+     baseTokenAddress: pairToken0.address,
+     quoteTokenAddress: pairToken1.address,
+-    feePct: 0.3, // Pancakeswap V2 fee is fixed at 0.3%
++    feePct,
+     price,
+     baseTokenAmount,
+     quoteTokenAmount,
+diff --git a/src/connectors/pancakeswap/amm-routes/quoteSwap.ts b/src/connectors/pancakeswap/amm-routes/quoteSwap.ts
+index 325a9b7..87d6a9f 100644
+--- a/src/connectors/pancakeswap/amm-routes/quoteSwap.ts
++++ b/src/connectors/pancakeswap/amm-routes/quoteSwap.ts
+@@ -1,6 +1,6 @@
+ import { Token, CurrencyAmount, Percent, TradeType } from '@pancakeswap/sdk';
+ import { Route as V2Route, Trade as V2Trade } from '@pancakeswap/v2-sdk';
+-import { BigNumber } from 'ethers';
++import { BigNumber, Contract } from 'ethers';
+ 
+ import { Ethereum } from '../../../chains/ethereum/ethereum';
+ import { QuoteSwapResponseType } from '../../../schemas/amm-schema';
+@@ -10,10 +10,146 @@ import { toRawAmount } from '../../../services/raw-amount';
+ import { Pancakeswap } from '../pancakeswap';
+ import { PancakeswapConfig } from '../pancakeswap.config';
+ import { formatTokenAmount } from '../pancakeswap.utils';
++import {
++  getPancakeswapV2RouterAddress,
++  IPancakeswapV2FactoryABI,
++  IPancakeswapV2PairABI,
++  IPancakeswapV2Router02ABI,
++} from '../pancakeswap.contracts';
+ 
+ import { resolveSwapPair } from './poolTokens';
+ 
++const BSC_TESTNET_CHAIN_ID = 97;
++const BSC_TESTNET_IUK_WBNB_POOL = '0xc4cb71e394cf86f76a76acf6b901405ad02b0dbe';
++const BSC_TESTNET_IUK = '0x85c8d0f5fe3fb5359a6e2e96ed95cf6b76539d57';
++const BSC_TESTNET_WBNB = '0xae13d989dac2f0debff460ac112a837c89baa7cd';
++const BSC_TESTNET_ROUTER = '0xd99d1c33f9fc3444f8101754abc46c52416550d1';
++const BSC_TESTNET_FACTORY = '0x6725f303b657a9451d8ba641348b6761a6cc7a17';
++
++/** Convert a finite JS number's canonical decimal text to exact integer units; reject excess precision. */
++function exactScaledInteger(value: number, scale: number, label: string): BigNumber {
++  if (!Number.isFinite(value) || value < 0) throw httpErrors.badRequest(`Invalid ${label}`);
++  const text = String(value).toLowerCase();
++  const match = /^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/.exec(text);
++  if (!match) throw httpErrors.badRequest(`Invalid ${label}`);
++  const fraction = match[2] || '';
++  const exponent = Number(match[3] || 0);
++  const digits = BigNumber.from((match[1] + fraction).replace(/^0+(?=\d)/, ''));
++  const decimalPlaces = fraction.length - exponent;
++  if (decimalPlaces <= 0) return digits.mul(scale).mul(BigNumber.from(10).pow(-decimalPlaces));
++  const numerator = digits.mul(scale);
++  const divisor = BigNumber.from(10).pow(decimalPlaces);
++  if (!numerator.mod(divisor).isZero()) throw httpErrors.badRequest(`${label} supports at most two decimal places`);
++  return numerator.div(divisor);
++}
++
++function validateTestnetQuoteInputs(amount: number, slippagePct: number, decimals: number): { amountRaw: BigNumber; slippageBps: BigNumber } {
++  if (!Number.isFinite(amount) || amount <= 0) throw httpErrors.badRequest('Amount must be a finite positive number');
++  const amountRaw = BigNumber.from(toRawAmount(amount, decimals));
++  if (amountRaw.isZero()) throw httpErrors.badRequest('Amount rounds to zero token units');
++  if (!Number.isFinite(slippagePct) || slippagePct < 0 || slippagePct > 100) {
++    throw httpErrors.badRequest('Slippage must be a finite percentage between 0 and 100');
++  }
++  const slippageBps = exactScaledInteger(slippagePct, 100, 'slippage');
++  if (slippageBps.gt(10000)) throw httpErrors.badRequest('Slippage is outside supported range');
++  return { amountRaw, slippageBps };
++}
++
++/** Only this observed testnet pool is supported; all quotes remain provider-backed read-only calls. */
++async function quoteBscTestnetPool(
++  network: string,
++  pancakeswap: Pancakeswap,
++  poolAddress: string,
++  baseToken: Token,
++  quoteToken: Token,
++  amount: number,
++  side: 'BUY' | 'SELL',
++  slippagePct: number,
++): Promise<any> {
++  if (network !== 'bsc-testnet') {
++    throw new Error('Internal testnet quote guard mismatch');
++  }
++  if (poolAddress.toLowerCase() !== BSC_TESTNET_IUK_WBNB_POOL) {
++    throw httpErrors.badRequest('Unsupported BSC testnet pool; quote is restricted to the verified IUK/WBNB pool');
++  }
++  const allowed = new Set([BSC_TESTNET_IUK, BSC_TESTNET_WBNB]);
++  if (!allowed.has(baseToken.address.toLowerCase()) || !allowed.has(quoteToken.address.toLowerCase()) ||
++      baseToken.address.toLowerCase() === quoteToken.address.toLowerCase()) {
++    throw httpErrors.badRequest('Unsupported BSC testnet token pair');
++  }
++
++  const ethereum = await Ethereum.getInstance(network);
++  const observedNetwork = await ethereum.provider.getNetwork();
++  if (Number(observedNetwork.chainId) !== BSC_TESTNET_CHAIN_ID || ethereum.chainId !== BSC_TESTNET_CHAIN_ID) {
++    throw httpErrors.badRequest('BSC testnet RPC chain ID mismatch; quote refused');
++  }
++
++  const pair = await pancakeswap.getV2Pool(baseToken, quoteToken, poolAddress);
++  if (!pair || pair.token0.address.toLowerCase() === pair.token1.address.toLowerCase() ||
++      !allowed.has(pair.token0.address.toLowerCase()) || !allowed.has(pair.token1.address.toLowerCase()) ||
++      ![pair.token0.address.toLowerCase(), pair.token1.address.toLowerCase()].includes(baseToken.address.toLowerCase()) ||
++      ![pair.token0.address.toLowerCase(), pair.token1.address.toLowerCase()].includes(quoteToken.address.toLowerCase())) {
++    throw httpErrors.notFound('Verified IUK/WBNB testnet pool not found');
++  }
++  const exactIn = side === 'SELL';
++  const [inputToken, outputToken] = exactIn ? [baseToken, quoteToken] : [quoteToken, baseToken];
++  const path = [inputToken.address, outputToken.address];
++  const routerAddress = getPancakeswapV2RouterAddress(network);
++  if (routerAddress.toLowerCase() !== BSC_TESTNET_ROUTER) {
++    throw httpErrors.badRequest('BSC testnet router does not match the verified quote router');
++  }
++  const router = new Contract(routerAddress, IPancakeswapV2Router02ABI.abi, ethereum.provider);
++  const routerFactory = String(await router.factory()).toLowerCase();
++  const pairContract = new Contract(poolAddress, IPancakeswapV2PairABI.abi, ethereum.provider);
++  const pairFactory = String(await pairContract.factory()).toLowerCase();
++  if (routerFactory !== BSC_TESTNET_FACTORY || pairFactory !== BSC_TESTNET_FACTORY) {
++    throw httpErrors.badRequest('BSC testnet router/pair factory mismatch; quote refused');
++  }
++  const factory = new Contract(BSC_TESTNET_FACTORY, IPancakeswapV2FactoryABI.abi, ethereum.provider);
++  const canonicalPair = String(await factory.getPair(baseToken.address, quoteToken.address)).toLowerCase();
++  if (canonicalPair !== poolAddress.toLowerCase()) {
++    throw httpErrors.badRequest('BSC testnet factory does not resolve this token pair to the requested pool');
++  }
++  const requested = validateTestnetQuoteInputs(amount, slippagePct, exactIn ? inputToken.decimals : outputToken.decimals);
++  const requestedRaw = requested.amountRaw;
++  const amounts = exactIn
++    ? await router.getAmountsOut(requestedRaw, path)
++    : await router.getAmountsIn(requestedRaw, path);
++  if (!amounts || amounts.length !== 2) {
++    throw httpErrors.badRequest('BSC testnet router returned an invalid quote');
++  }
++  const rawAmountIn = BigNumber.from(amounts[0]);
++  const rawAmountOut = BigNumber.from(amounts[1]);
++  const slippageBps = requested.slippageBps.toNumber();
++  const rawMinAmountOut = exactIn
++    ? rawAmountOut.mul(10000 - slippageBps).div(10000)
++    : rawAmountOut;
++  const rawMaxAmountIn = exactIn
++    ? rawAmountIn
++    : rawAmountIn.mul(10000 + slippageBps).add(9999).div(10000);
++
++  const reserveIn = BigNumber.from(pair.reserveOf(inputToken).quotient.toString());
++  const reserveOut = BigNumber.from(pair.reserveOf(outputToken).quotient.toString());
++  const spotOutput = rawAmountIn.mul(reserveOut).div(reserveIn);
++  const impactBps = spotOutput.gt(rawAmountOut) && !spotOutput.isZero()
++    ? spotOutput.sub(rawAmountOut).mul(10000).div(spotOutput).toNumber()
++    : 0;
++  const estimatedAmountIn = formatTokenAmount(rawAmountIn.toString(), inputToken.decimals);
++  const estimatedAmountOut = formatTokenAmount(rawAmountOut.toString(), outputToken.decimals);
++
++  return {
++    poolAddress, estimatedAmountIn, estimatedAmountOut,
++    minAmountOut: formatTokenAmount(rawMinAmountOut.toString(), outputToken.decimals),
++    maxAmountIn: formatTokenAmount(rawMaxAmountIn.toString(), inputToken.decimals),
++    priceImpact: impactBps / 100, inputToken, outputToken,
++    rawAmountIn: rawAmountIn.toString(), rawAmountOut: rawAmountOut.toString(),
++    rawMinAmountOut: rawMinAmountOut.toString(), rawMaxAmountIn: rawMaxAmountIn.toString(),
++    pathAddresses: path,
++  };
++}
++
+ async function quoteAmmSwap(
++  network: string,
+   pancakeswap: Pancakeswap,
+   poolAddress: string,
+   baseToken: Token,
+@@ -22,6 +158,9 @@ async function quoteAmmSwap(
+   side: 'BUY' | 'SELL',
+   slippagePct: number = PancakeswapConfig.config.slippagePct,
+ ): Promise<any> {
++  if (network === 'bsc-testnet') {
++    return quoteBscTestnetPool(network, pancakeswap, poolAddress, baseToken, quoteToken, amount, side, slippagePct);
++  }
+   try {
+     // Get the V2 pair
+     const pair = await pancakeswap.getV2Pool(baseToken, quoteToken, poolAddress);
+@@ -142,6 +281,7 @@ export async function getPancakeswapAmmQuote(
+ 
+   // Get the quote
+   const quote = await quoteAmmSwap(
++    network,
+     pancakeswap,
+     poolAddress,
+     baseTokenObj,
